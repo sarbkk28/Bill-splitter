@@ -155,3 +155,42 @@ You must understand every line you submit. We check this with your video and in 
 5. Paste the repository link and the video link in the application form.
 
 We will run `pnpm install && pnpm check && pnpm typecheck && pnpm test` on your repository.
+
+## Decisions
+
+1. **The database decides who pays, not the code.** Paying a share is one statement:
+   `UPDATE shares SET paid_at = ?, idempotency_key = ? WHERE id = ? AND bill_id = ? AND paid_at IS NULL`.
+   SQLite runs writes one at a time, so when two requests race, only the first one changes the row.
+   The loser updates nothing, and a follow-up read decides the answer: same `Idempotency-Key` → `200`
+   with the stored result (same `paidAt`), different key → `409`. There is no "read, then write" gap
+   for a second request to slip through. A test sends 10 payments at once and checks that exactly one wins.
+
+2. **The idempotency key is stored on the share itself, not in a separate table.** The only
+   operation that needs a key is "pay this share", and a share is paid at most once, so one column is
+   enough. The `shares_paid_has_key` CHECK makes sure a share is either unpaid (no time, no key) or paid
+   (both). Trade-off: keys are scoped to one share. A general idempotency table (key → stored response)
+   would be needed if more endpoints needed keys, or if reusing a key across shares had to be rejected.
+
+3. **Money is integer cents everywhere, enforced at three layers.** The API rejects anything that is not
+   a positive safe integer (`0`, `-100`, `10.5`, `"1000"`, `null`, `NaN`). The schema repeats the rule with
+   `CHECK (typeof(total_cents) = 'integer' AND total_cents > 0)`, because SQLite would otherwise store
+   `10.5`. The split uses only integer maths (`floor` + remainder), and the bill and its shares are saved in
+   one D1 batch (a transaction), so the shares always add up to the total. The web page converts the
+   typed dollar amount to cents with a regex, never with floating-point multiplication.
+
+### Named constraints
+
+| Constraint                                                               | What it stops                                                                              |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| `members_home_fk`, `bills_home_fk`, `shares_bill_fk`, `shares_member_fk` | Rows that point to a home, bill or member that does not exist                              |
+| `members_home_position_unique`                                           | Two members of one home with the same position, which would make the split order ambiguous |
+| `bills_total_positive_integer`                                           | A total that is zero, negative or fractional                                               |
+| `shares_amount_non_negative_integer`                                     | A negative or fractional share                                                             |
+| `shares_bill_member_unique`                                              | A member getting two shares of the same bill                                               |
+| `shares_paid_has_key`                                                    | A share that is paid without a key, or has a key without being paid                        |
+| `*_name_not_blank`, `bills_title_not_blank`                              | Empty or whitespace-only names and titles                                                  |
+
+### Extra endpoints for the web page
+
+`GET /api/homes`, `GET /api/homes/:homeId` (with members) and `GET /api/homes/:homeId/bills` (bills with
+their shares). Extra tests for the "Cases you must handle" list are in `api/test/edge-cases.test.ts`.
